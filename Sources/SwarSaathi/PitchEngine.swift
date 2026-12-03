@@ -29,6 +29,13 @@ struct CaptureRoute: Codable {
     let channels: Int
     let reportedInputLatencyMs: Double
     let ioBufferDurationMs: Double
+    var outputTypes: [String]? = nil
+    var tanpuraSourceHz: Double? = nil
+    var tanpuraPitchCents: Float? = nil
+    var tanpuraVolume: Float? = nil
+    var tanpuraAssetSHA256: String? = nil
+    var tanpuraRate: Float? = nil
+    var tanpuraFinalVolume: Float? = nil
 }
 
 /// Preserves AVAudioEngine/session ownership; one bounded worker per recording.
@@ -40,12 +47,34 @@ final class PitchEngine {
     private var engine = AVAudioEngine()
     private var engineObserver: NSObjectProtocol?
     private var activeInputIDs: [String] = []
+    private var activeOutputIDs: [String] = []
+    private var tanpura: TanpuraPlayer?
+    private var ownsPreferredInput = false
     private var activeRun: AudioProcessingRun?
     private var lastRun: AudioProcessingRun?
     private var generation: UInt64 = 0
     private var deliveryTimer: Timer?
     private var tapInstalled = false
     private(set) var captureRoute: CaptureRoute?
+
+    var verifiedAccompanimentRouteText: String? {
+        let session = AVAudioSession.sharedInstance()
+        guard tanpura != nil, accompanimentRouteUnchanged(session) else { return nil }
+        let input = session.currentRoute.inputs.map { "\($0.portName) [\($0.portType.rawValue)]" }.joined(separator: ", ")
+        let output = session.currentRoute.outputs.map { "\($0.portName) [\($0.portType.rawValue)]" }.joined(separator: ", ")
+        return "Input: \(input)\nOutput: \(output)"
+    }
+
+    func setTanpuraVolume(_ value: Float) {
+        precondition(Thread.isMainThread)
+        guard value.isFinite, (0...1).contains(value), let tanpura, tanpura.isPlaying else { return }
+        guard accompanimentRouteUnchanged(AVAudioSession.sharedInstance()) else {
+            interrupt(.failed("Headphone output changed."))
+            return
+        }
+        tanpura.setVolume(value)
+        captureRoute?.tanpuraFinalVolume = value
+    }
 
     var diagnostics: PitchEngineDiagnostics {
         (activeRun ?? lastRun ?? AudioProcessingRun(generation: 0, sampleRate: 44100)).diagnostics
@@ -72,7 +101,7 @@ final class PitchEngine {
                                         object: nil, queue: .main) { [weak self] n in
             guard let raw = n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
                   let reason = AVAudioSession.RouteChangeReason(rawValue: raw),
-                  reason != .categoryChange else { return }
+                  reason != .categoryChange || self?.tanpura != nil else { return }
             self?.handleConfigurationChange()
         })
     }
@@ -92,7 +121,9 @@ final class PitchEngine {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         deliveryTimer?.invalidate()
         if tapInstalled { engine.inputNode.removeTap(onBus: 0) }
+        tanpura?.stopPlayback()
         engine.stop()
+        tanpura?.detach(from: engine)
         activeRun?.stop()
     }
 
@@ -124,15 +155,17 @@ final class PitchEngine {
 
     // MARK: Start / stop
 
-    func start() throws {
+    func start() throws { try start(tanpuraSettings: nil) }
+
+    func start(tanpuraSettings: TanpuraSettings?) throws {
         precondition(Thread.isMainThread)
         wantsRunning = true
         do {
-            try startEngine()
+            try startEngine(tanpuraSettings: tanpuraSettings)
         } catch {
             wantsRunning = false
             stopEngineOnly()
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            deactivateSession()
             throw error
         }
     }
@@ -141,19 +174,49 @@ final class PitchEngine {
         precondition(Thread.isMainThread)
         wantsRunning = false
         stopEngineOnly()
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        deactivateSession()
     }
 
-    private func startEngine() throws {
-        guard !engine.isRunning else { return }
+    private func deactivateSession() {
+        let session = AVAudioSession.sharedInstance()
+        if ownsPreferredInput {
+            try? session.setPreferredInput(nil)
+            ownsPreferredInput = false
+        }
+        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    private func startEngine(tanpuraSettings: TanpuraSettings?) throws {
+        if engine.isRunning {
+            guard tanpuraSettings == nil && tanpura == nil else { throw TanpuraError.unsupportedCapture }
+            return
+        }
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.record, mode: .measurement, options: [.allowBluetooth])
-            try session.setActive(true, options: [])
+            if tanpuraSettings != nil {
+                // A2DP output only: avoid HFP taking priority and changing the
+                // microphone bandwidth. Never override to speaker.
+                try session.setCategory(.playAndRecord, mode: .measurement, options: [.allowBluetoothA2DP])
+                try session.setActive(true, options: [])
+                if let builtIn = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+                    try session.setPreferredInput(builtIn)
+                    ownsPreferredInput = true
+                }
+            } else {
+                try session.setCategory(.record, mode: .measurement, options: [.allowBluetooth])
+                try session.setActive(true, options: [])
+            }
         } catch {
             throw PitchEngineError.session(error.localizedDescription)
         }
         guard session.isInputAvailable else { throw PitchEngineError.noInput }
+        if let settings = tanpuraSettings {
+            try Self.requireAccompanimentRoute(session.currentRoute)
+            let player = TanpuraPlayer()
+            try player.prepare(on: engine, settings: settings)
+            tanpura = player
+            activeOutputIDs = session.currentRoute.outputs.map(\.uid)
+        }
 
         let input = engine.inputNode
         let format = input.inputFormat(forBus: 0)
@@ -166,6 +229,15 @@ final class PitchEngine {
         captureRoute = CaptureRoute(inputTypes: session.currentRoute.inputs.map { $0.portType.rawValue },
             sampleRate: format.sampleRate, channels: Int(format.channelCount),
             reportedInputLatencyMs: session.inputLatency * 1000, ioBufferDurationMs: session.ioBufferDuration * 1000)
+        if let settings = tanpuraSettings {
+            captureRoute?.outputTypes = session.currentRoute.outputs.map { $0.portType.rawValue }
+            captureRoute?.tanpuraSourceHz = TanpuraSettings.sourceHz
+            captureRoute?.tanpuraPitchCents = settings.cents
+            captureRoute?.tanpuraVolume = settings.volume
+            captureRoute?.tanpuraFinalVolume = settings.volume
+            captureRoute?.tanpuraAssetSHA256 = TanpuraSettings.loopSHA256
+            captureRoute?.tanpuraRate = TanpuraSettings.rate
+        }
         activeRun = run
         lastRun = run
         run.start()
@@ -195,11 +267,22 @@ final class PitchEngine {
             try engine.start()
         } catch {
             stopEngineOnly()
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            deactivateSession()
             throw PitchEngineError.engine(error.localizedDescription)
+        }
+        if let tanpura {
+            // Recheck the route after engine negotiation and before audible playback.
+            try Self.requireAccompanimentRoute(session.currentRoute)
+            guard accompanimentRouteUnchanged(session) else { throw TanpuraError.headphonesRequired }
+            tanpura.play()
         }
         let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self, weak run] _ in
             guard let self = self, let run = run, self.activeRun === run else { return }
+            if self.tanpura != nil && !self.accompanimentRouteUnchanged(AVAudioSession.sharedInstance()) {
+                self.tanpura?.stopPlayback()
+                self.interrupt(.failed("Headphone output or microphone route changed. Reconnect your AirPods and start again."))
+                return
+            }
             if let fault = run.captureFault(now: ProcessInfo.processInfo.systemUptime) {
                 self.interrupt(.failed(fault))
                 return
@@ -227,12 +310,20 @@ final class PitchEngine {
             engine.inputNode.removeTap(onBus: 0)
             tapInstalled = false
         }
+        tanpura?.stopPlayback()
         engine.stop()
+        tanpura?.detach(from: engine)
+        tanpura = nil
+        activeOutputIDs = []
         return run
     }
 
     func hasAudioForFinalWindow(endingAt end: Double) -> Bool {
-        activeRun?.hasAudioForFinalWindow(endingAt: end) ?? false
+        if tanpura != nil && !accompanimentRouteUnchanged(AVAudioSession.sharedInstance()) {
+            interrupt(.failed("Required AirPods route changed before the final capture window."))
+            return false
+        }
+        return activeRun?.hasAudioForFinalWindow(endingAt: end) ?? false
     }
 
     // Freeze admission before draining. The main thread stays available while
@@ -240,7 +331,7 @@ final class PitchEngine {
     func finishCapture(_ completion: @escaping ([PitchFrame], PitchEngineDiagnostics) -> Void) {
         wantsRunning = false
         let run = detachCapture()
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        deactivateSession()
         guard let run else { completion([], diagnostics); return }
         DispatchQueue.global(qos: .userInitiated).async {
             _ = run.stop(drainPending: true)
@@ -272,9 +363,28 @@ final class PitchEngine {
         if type == .began { interrupt(.interrupted) }
     }
 
+    private static func requireAccompanimentRoute(_ route: AVAudioSessionRouteDescription) throws {
+        // iOS exposes port type, not reliable AirPods model or in-ear state.
+        guard TanpuraRoutePolicy.allPorts(route.outputs.map { $0.portType.rawValue }, equal: AVAudioSession.Port.bluetoothA2DP.rawValue)
+        else { throw TanpuraError.headphonesRequired }
+        guard TanpuraRoutePolicy.allPorts(route.inputs.map { $0.portType.rawValue }, equal: AVAudioSession.Port.builtInMic.rawValue)
+        else { throw TanpuraError.builtInMicRequired }
+    }
+
+    private func accompanimentRouteUnchanged(_ session: AVAudioSession) -> Bool {
+        (try? Self.requireAccompanimentRoute(session.currentRoute)) != nil &&
+            session.currentRoute.outputs.map(\.uid) == activeOutputIDs &&
+            session.currentRoute.inputs.map(\.uid) == activeInputIDs
+    }
+
     private func handleConfigurationChange() {
         guard let run = activeRun, wantsRunning else { return }
         let session = AVAudioSession.sharedInstance()
+        if tanpura != nil && !accompanimentRouteUnchanged(session) {
+            tanpura?.stopPlayback()
+            interrupt(.failed("Headphone output or microphone route changed. Reconnect your AirPods and start again."))
+            return
+        }
         let sameInput = session.currentRoute.inputs.map(\.uid) == activeInputIDs
         let current = engine.inputNode.inputFormat(forBus: 0)
         if engine.isRunning && sameInput && current.sampleRate == run.sampleRate &&
@@ -285,6 +395,7 @@ final class PitchEngine {
     private func interrupt(_ status: EngineStatus) {
         guard wantsRunning, let run = activeRun else { return }
         wantsRunning = false
+        tanpura?.stopPlayback() // mute before notifying the practice coordinator
         onStatus?(status)
         if activeRun === run { stop() }
     }

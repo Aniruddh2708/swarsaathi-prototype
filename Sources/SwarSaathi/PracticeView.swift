@@ -24,11 +24,16 @@ struct PracticeView: View {
                 if vm.phase == .finishing {
                     ProgressView("Finishing recording…")
                 } else if vm.phase == .finished, let summary = vm.finishedSummary {
+                    if vm.accompaniedAttempt {
+                        Text("Accompanied demo — scores are diagnostic until microphone isolation is verified on the iPhone.")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
                     SummaryView(summary: summary, results: vm.results, bpm: vm.bpm, captureWarning: vm.captureWarning,
                                 timingWasEstimated: vm.timingWasEstimated,
                                 targets: vm.targets, auditURL: vm.auditURL) { vm.prepareAgain() }
                 } else {
-                    if vm.phase == .idle { configurationCard }
+                    if vm.phase == .idle { configurationCard; accompanimentCard }
+                    if vm.phase == .running && vm.accompaniedAttempt { accompanimentLiveCard }
                     controls
                     if vm.phase == .running { liveCard }
                     graphCard
@@ -76,6 +81,45 @@ struct PracticeView: View {
                     .font(.footnote).foregroundColor(.swarOrange)
             }
         }.card()
+    }
+
+    private var accompanimentCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("Tanpura accompaniment", isOn: $vm.tanpuraEnabled).tint(.swarPurple)
+                .accessibilityIdentifier("demo.tanpura")
+            if vm.tanpuraEnabled {
+                Text("Tuned to your confirmed Sa: \(vm.sa, specifier: "%.1f") Hz")
+                    .font(.subheadline)
+                volumeControl
+                Text("Connect and wear AirPods. Start checks stereo Bluetooth output and the built-in iPhone microphone. Tanpura cadence is independent of BPM.")
+                    .font(.footnote).foregroundColor(.secondary)
+                if let issue = vm.tanpuraIssue {
+                    Text(issue).font(.footnote).foregroundColor(.swarOrange)
+                }
+            }
+        }.card().disabled(vm.isStarting || vm.referencePlaying)
+    }
+
+    private var accompanimentLiveCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Tanpura + live microphone", systemImage: "headphones")
+                .font(.headline).foregroundColor(.swarPurple)
+            if let route = vm.activeRouteText {
+                Text(route).font(.caption).foregroundColor(.secondary)
+                    .accessibilityIdentifier("demo.activeRoute")
+            }
+            volumeControl
+        }.card()
+    }
+
+    private var volumeControl: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Tanpura volume: \(Int(vm.tanpuraVolume * 100))%").font(.footnote)
+            Slider(value: $vm.tanpuraVolume, in: 0...1)
+                .tint(.swarPurple)
+                .accessibilityLabel("Tanpura volume")
+                .accessibilityValue("\(Int(vm.tanpuraVolume * 100)) percent")
+        }
     }
 
     private var header: some View {

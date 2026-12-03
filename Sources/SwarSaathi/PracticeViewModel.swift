@@ -33,6 +33,23 @@ final class PracticeViewModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var banner: String?
     @Published var permissionDenied = false
+    @Published var tanpuraEnabled = true
+    @Published var tanpuraVolume: Double = 0.20 {
+        didSet {
+            if phase == .running && tanpuraEnabled {
+                engine.setTanpuraVolume(Float(tanpuraVolume))
+            }
+        }
+    }
+    @Published private(set) var activeRouteText: String?
+    @Published private(set) var accompaniedAttempt = false
+
+    var tanpuraIssue: String? {
+        guard tanpuraEnabled else { return nil }
+        if TanpuraSettings.bundledURL == nil { return TanpuraError.missingAsset.localizedDescription }
+        do { _ = try TanpuraSettings(saHz: sa, volume: Float(tanpuraVolume)); return nil }
+        catch { return error.localizedDescription }
+    }
 
     private let engine: PitchEngine
     private let reference = ReferencePlayer()
@@ -80,7 +97,7 @@ final class PracticeViewModel: ObservableObject {
         }
         return exercises[selectedExerciseIndex].rangeHint(sa: sa, lowerHz: lowerHz, upperHz: upperHz)
     }
-    var canStart: Bool { !isStarting && phase == .idle && exerciseFitsRange }
+    var canStart: Bool { !isStarting && phase == .idle && exerciseFitsRange && tanpuraIssue == nil }
 
     private func configurationChanged() {
         guard phase != .running && phase != .finishing else { return }
@@ -126,7 +143,7 @@ final class PracticeViewModel: ObservableObject {
 
     func start() {
         guard canStart else {
-            errorMessage = rangeMessage ?? "Choose an exercise before starting."
+            errorMessage = tanpuraIssue ?? rangeMessage ?? "Choose an exercise before starting."
             return
         }
         // Starting is an explicit choice; optional playback ends before permission/capture.
@@ -158,7 +175,13 @@ final class PracticeViewModel: ObservableObject {
         engine.onFrame = { [weak self] frame in self?.handle(frame) }
         engine.onStatus = { [weak self] status in self?.handle(status) }
         do {
-            try engine.start()
+            if tanpuraEnabled {
+                try engine.start(tanpuraSettings: TanpuraSettings(saHz: sa, volume: Float(tanpuraVolume)))
+                accompaniedAttempt = true
+                activeRouteText = engine.verifiedAccompanimentRouteText
+            } else {
+                try engine.start()
+            }
             sessionStart = CACurrentMediaTime() + 3 * 60 / timeline.bpm
             lastVoicedTime = sessionStart!
             phase = .running
@@ -169,7 +192,7 @@ final class PracticeViewModel: ObservableObject {
         } catch {
             engine.stop()
             NSLog("Practice microphone start failed: %@", error.localizedDescription)
-            errorMessage = "Couldn’t start the microphone. Check its connection and try again."
+            errorMessage = (error as? TanpuraError)?.errorDescription ?? "Couldn’t start audio: \(error.localizedDescription)"
             phase = .idle
         }
     }
@@ -188,6 +211,8 @@ final class PracticeViewModel: ObservableObject {
         timingWasEstimated = false
         finishedSummary = nil
         incompleteReason = nil
+        accompaniedAttempt = false
+        activeRouteText = nil
         auditURL = nil
         feedbackKind = .neutral
         feedback = "Count-in…"
@@ -309,7 +334,7 @@ final class PracticeViewModel: ObservableObject {
         case .interrupted: finish(incomplete: true, reason: "Audio interrupted. Restart rather than resume an uncertain timeline.", userMessage: "Recording was interrupted. Tap Practice Again when ready.", captureFault: true)
         case .failed(let message):
             NSLog("Practice microphone failed: %@", message)
-            finish(incomplete: true, reason: message, userMessage: "Recording stopped. Check your microphone, then tap Practice Again.", captureFault: true)
+            finish(incomplete: true, reason: message, userMessage: accompaniedAttempt ? "Audio stopped: \(message) Reconnect your AirPods and try again." : "Recording stopped. Check your microphone, then tap Practice Again.", captureFault: true)
         }
     }
 
@@ -363,6 +388,7 @@ final class PracticeViewModel: ObservableObject {
         let capture: PitchEngineDiagnostics
         let incomplete: Bool
         let reason: String?
+        let accompanimentIsolationValidated: Bool?
     }
 
     private func writeAudit(incomplete: Bool, summary: PracticeSummary, results: [NoteResult],
@@ -373,7 +399,7 @@ final class PracticeViewModel: ObservableObject {
             let audit = Audit(schemaVersion: 3, createdUTC: ISO8601DateFormatter().string(from: Date()), source: "AVAudioEngine microphone raw YIN observations", saHz: sa, timeline: timeline,
                               observations: observations, thresholds: thresholds, summary: summary, results: results,
                               route: route, capture: diagnostics,
-                              incomplete: incomplete, reason: incompleteReason)
+                              incomplete: incomplete, reason: incompleteReason, accompanimentIsolationValidated: accompaniedAttempt ? false : nil)
             let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let url = directory.appendingPathComponent("practice-\(UUID().uuidString).json")
             try encoder.encode(audit).write(to: url, options: .atomic)
