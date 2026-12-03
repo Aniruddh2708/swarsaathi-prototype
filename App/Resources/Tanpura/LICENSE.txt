@@ -1,0 +1,9 @@
+Tanpura in E — iluppai, 13 March 2012
+https://freesound.org/people/iluppai/sounds/148850/
+CC0 1.0 Universal — https://creativecommons.org/publicdomain/zero/1.0/
+Original: 148850__iluppai__tanpura-in-e.wav (4015644 bytes, 1003900 frames, stereo PCM16, 44100 Hz).
+Original SHA-256: 4455a5228a8809f42d5f61fe9d76636cf3c5ece4ac2516200bf788b4d1bdb30c
+Estimated tonic: middle Sa 161.4 Hz, lower Sa 80.7 Hz; harmonic-family analysis.
+Loop: 801457 frames, stereo PCM16, 44100 Hz, 18.173628118 s.
+Loop SHA-256: 956e01e0e30df7fde16eb3baff007c4642cab689a81c4588790e54ec4980c82c
+Modification: crop matching cadence; source frame 39689 to 841146, 7938-frame complementary raised-cosine overlap, round to PCM16. No pitch, gain or tempo modification.

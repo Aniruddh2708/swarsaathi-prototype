@@ -2,7 +2,7 @@ name: Swift checks
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'demo/dec04-tanpura-live-pitch']
   pull_request:
 
 permissions:
@@ -18,8 +18,21 @@ jobs:
         run: xcodebuild -version && swift --version
       - name: Core regression tests (Apple Accelerate path)
         run: swift test --configuration release --jobs 2
+      - name: Native acoustic playback and route policy
+        if: startsWith(github.ref, 'refs/heads/demo/')
+        run: |
+          test -f App/Resources/Tanpura/tanpura-loop.wav
+          echo "956e01e0e30df7fde16eb3baff007c4642cab689a81c4588790e54ec4980c82c  App/Resources/Tanpura/tanpura-loop.wav" | shasum -a 256 -c -
+          bash scripts/test-tanpura-demo.sh
       - name: Build application for simulator
         run: >-
           xcodebuild -project SwarSaathi.xcodeproj -scheme SwarSaathi
           -configuration Debug -destination 'generic/platform=iOS Simulator'
           -derivedDataPath .build/xcode CODE_SIGNING_ALLOWED=NO build
+      - name: Verify bundled resource
+        if: startsWith(github.ref, 'refs/heads/demo/')
+        run: |
+          echo "956e01e0e30df7fde16eb3baff007c4642cab689a81c4588790e54ec4980c82c  .build/xcode/Build/Products/Debug-iphonesimulator/SwarSaathi.app/Tanpura/tanpura-loop.wav" | shasum -a 256 -c -
+      - name: Build unsigned physical iPhone target
+        if: startsWith(github.ref, 'refs/heads/demo/')
+        run: xcodebuild -project SwarSaathi.xcodeproj -scheme SwarSaathi -configuration Debug -destination 'generic/platform=iOS' -derivedDataPath .build/device CODE_SIGNING_ALLOWED=NO build
